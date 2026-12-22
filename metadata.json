@@ -1,0 +1,6 @@
+{
+  "name": "Droid Containers",
+  "description": "Run Docker and OCI images on Android without root using proot containers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
