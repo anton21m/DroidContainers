@@ -49,16 +49,16 @@ object ContainerDns {
         servers.take(MAX_SERVERS).joinToString("") { "nameserver $it\n" }
 }
 
-/** 读取 Android 系统当前活跃网络的 DNS 服务器（无需权限）。 */
+/** Reads DNS servers from the active Android network (requires ACCESS_NETWORK_STATE; falls back to empty on error). */
 class SystemDnsReader(private val context: Context) {
 
-    fun currentServers(): List<String> {
+    fun currentServers(): List<String> = runCatching {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return emptyList()
         val network = cm.activeNetwork ?: return emptyList()
         val lp = cm.getLinkProperties(network) ?: return emptyList()
-        return runCatching {
-            lp.dnsServers.mapNotNull { it.hostAddress?.takeIf { addr -> addr.isNotEmpty() } }
-        }.getOrDefault(emptyList())
-    }
+        lp.dnsServers.mapNotNull { it.hostAddress?.takeIf { addr -> addr.isNotEmpty() } }
+    }.onFailure { error ->
+        AppLogger.w("ContainerDns", "failed to read system DNS servers, using fallback", error)
+    }.getOrDefault(emptyList())
 }

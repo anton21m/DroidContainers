@@ -49,6 +49,7 @@ class ImageDefaultEntryTest {
     fun `working dir from config honours absolute path and rejects the rest`() {
         val f = write("""{"config":{"WorkingDir":"/application/"}}""")
         assertEquals("/application", ImageDefaultEntry.workingDirFromConfig(f))
+        assertEquals("/", ImageDefaultEntry.workingDirFromConfig(write("""{"config":{"WorkingDir":"/"}}""")))
         // 空串 / 相对路径 / 缺字段 / 非 JSON / 文件缺失一律 null（回落引擎默认 cwd）
         assertEquals(null, ImageDefaultEntry.workingDirFromConfig(write("""{"config":{"WorkingDir":""}}""")))
         assertEquals(null, ImageDefaultEntry.workingDirFromConfig(write("""{"config":{"WorkingDir":"app"}}""")))

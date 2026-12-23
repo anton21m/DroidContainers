@@ -89,16 +89,18 @@ object AppLogger {
     private enum class LogLevel { DEBUG, INFO, WARN, ERROR }
 
     private fun log(level: LogLevel, tag: String, message: String, throwable: Throwable?) {
-        android.util.Log.println(
-            when (level) {
-                LogLevel.DEBUG -> android.util.Log.DEBUG
-                LogLevel.INFO -> android.util.Log.INFO
-                LogLevel.WARN -> android.util.Log.WARN
-                LogLevel.ERROR -> android.util.Log.ERROR
-            },
-            "ACM/$tag",
-            message,
-        )
+        runCatching {
+            android.util.Log.println(
+                when (level) {
+                    LogLevel.DEBUG -> android.util.Log.DEBUG
+                    LogLevel.INFO -> android.util.Log.INFO
+                    LogLevel.WARN -> android.util.Log.WARN
+                    LogLevel.ERROR -> android.util.Log.ERROR
+                },
+                "ACM/$tag",
+                message,
+            )
+        }
         val line = buildString {
             append(timeFormat.format(java.time.Instant.now()))
             append(' ').append(level.name.first()).append('/').append(tag).append(": ").append(message)

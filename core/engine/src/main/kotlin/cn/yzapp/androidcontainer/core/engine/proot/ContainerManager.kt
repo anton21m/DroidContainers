@@ -111,6 +111,7 @@ class ContainerManager(
                             val n = input.read(buf)
                             if (n < 0) break
                             out.write(buf, 0, n)
+                            out.flush()
                             for (i in 0 until n) {
                                 if (buf[i].toInt() == '\n'.code) {
                                     logcatLine(containerId, pending.toString("UTF-8"))
@@ -187,13 +188,29 @@ class ContainerManager(
             raf.seek(byteOffset)
             ByteArray(readLen.toInt()).also { raf.readFully(it) }
         }
-        val text = String(bytes, Charsets.UTF_8)
-        val lastNewline = text.lastIndexOf('\n')
-        if (lastNewline < 0) return LogChunk(byteOffset, emptyList())
-        val complete = text.substring(0, lastNewline)
+        val isStillRunning = running.containsKey(containerId)
+        val lastNewlineByte = bytes.indexOfLast { it == '\n'.code.toByte() }
+        if (lastNewlineByte < 0) {
+            if (isStillRunning) return LogChunk(byteOffset, emptyList())
+            val complete = String(bytes, Charsets.UTF_8)
+            return LogChunk(
+                nextOffset = byteOffset + bytes.size,
+                lines = if (complete.isNotEmpty()) listOf(complete) else emptyList(),
+            )
+        }
+        val complete = String(bytes, 0, lastNewlineByte, Charsets.UTF_8)
+        val lines = complete.split('\n').filter { it.isNotEmpty() || complete.length > 1 }.toMutableList()
+        var nextOffset = byteOffset + lastNewlineByte + 1
+        if (!isStillRunning && nextOffset < byteOffset + bytes.size) {
+            val trailing = String(bytes, lastNewlineByte + 1, bytes.size - (lastNewlineByte + 1), Charsets.UTF_8)
+            if (trailing.isNotEmpty()) {
+                lines.add(trailing)
+            }
+            nextOffset = byteOffset + bytes.size
+        }
         return LogChunk(
-            nextOffset = byteOffset + lastNewline + 1,
-            lines = complete.split('\n').filter { it.isNotEmpty() || complete.length > 1 },
+            nextOffset = nextOffset,
+            lines = lines,
         )
     }
 

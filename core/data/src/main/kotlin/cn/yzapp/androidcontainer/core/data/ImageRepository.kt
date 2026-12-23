@@ -107,8 +107,17 @@ class ImageRepository(
                     )
                     )
                 throw e
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 AppLogger.w(TAG, "pull failed ref=$refRaw", e)
+                _pullStates.value = _pullStates.value + (
+                    refRaw to PullProgress(
+                        imageRef = refRaw,
+                        stage = PullStage.FAILED,
+                        message = e.message ?: e.javaClass.simpleName,
+                    )
+                    )
                 throw e
             } catch (e: Throwable) {
                 // Error（如 UnsatisfiedLinkError）不属于 Exception，若不在此落日志
@@ -209,6 +218,35 @@ class ImageRepository(
      * 否则返回 null。`onlyWhenCached = true` 用于 pull——只有「库存里已有该 ref」才算重拉（会清空旧
      * rootfs）；首次拉取不可能有运行中的容器在用，不拦。
      */
+    val engineDirectory: File get() = engineDir
+
+    /**
+     * Registers a newly created or committed image rootfs in the inventory database.
+     */
+    suspend fun registerImage(
+        ref: String,
+        repo: String,
+        tag: String,
+        rootfs: File,
+        manifestDigest: String = "",
+    ): ImageEntity = withContext(DefaultDispatcherProvider().io) {
+        AppLogger.i(TAG, "registerImage ref=$ref rootfs=${rootfs.path}")
+        pullMutex.withLock {
+            val entity = ImageEntity(
+                ref = ref,
+                repo = repo,
+                tag = tag,
+                manifestDigest = manifestDigest,
+                rootfsPath = rootfs.path,
+                sizeBytes = rootfs.walkBottomUp().filter { it.isFile }.map { it.length() }.sum(),
+                createdAt = System.currentTimeMillis(),
+            )
+            dao.upsertImage(entity)
+            _events.tryEmit(ImageEvent("pull", ref))
+            entity
+        }
+    }
+
     private suspend fun rejectIfInUse(ref: String, onlyWhenCached: Boolean): String? {
         if (onlyWhenCached && dao.findImage(ref) == null) return null
         val names = ImageUsage.runningContainerNames(dao.findContainersByImage(ref), ref)

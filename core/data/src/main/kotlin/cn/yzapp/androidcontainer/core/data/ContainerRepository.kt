@@ -80,6 +80,8 @@ class ContainerRepository(
     )
     private val terminals = TerminalSessionManager()
 
+    val nativeLibraryDir: File get() = File(appContext.applicationInfo.nativeLibraryDir)
+
     /**
      * 生命周期互斥锁：start / stop / remove 共用。
      * 只保护 start 会漏掉跨操作竞态（start 读到 entity 后 remove 删行，start 又把
@@ -148,7 +150,12 @@ class ContainerRepository(
         imageRef: String,
         entryCommand: List<String>,
         autoStart: Boolean = false,
+        environment: Map<String, String> = emptyMap(),
+        mounts: List<String> = emptyList(),
+        ports: List<Int> = emptyList(),
+        autoPull: Boolean = true,
     ): ContainerEntity = withContext(dispatchers.io) {
+        AppLogger.i(TAG, "create name=$name imageRef=$imageRef cmd=$entryCommand autoPull=$autoPull")
         if (name.isBlank()) {
             throw EngineException(EngineErrorCode.START_FAILED, "container name is blank")
         }
@@ -158,11 +165,14 @@ class ContainerRepository(
             throw EngineException(EngineErrorCode.START_FAILED, "name '${name.trim()}' already in use")
         }
         if (dao.findImage(imageRef) == null) {
+            if (!autoPull) {
+                throw EngineException(EngineErrorCode.IMAGE_MISSING, "No such image: $imageRef")
+            }
             // 镜像缺失 → 自动拉取（多镜像源回退由 PullEngine 编排）；pull 成功后记录已入库
             images?.pull(imageRef)
             dao.findImage(imageRef)
                 ?: throw EngineException(
-                    EngineErrorCode.START_FAILED,
+                    EngineErrorCode.IMAGE_MISSING,
                     "image $imageRef pulled but record missing",
                 )
         }
@@ -173,8 +183,11 @@ class ContainerRepository(
             status = ContainerStatus.CREATED,
             autoStart = autoStart,
             createdAt = System.currentTimeMillis(),
-            // docker create 的 Cmd 必须落库，否则启动时静默回落镜像默认入口（审查 P1-16）
             cmdJson = ContainerPayloads.encodeList(entryCommand),
+            envJson = ContainerPayloads.encodeMap(environment),
+            mountsJson = ContainerPayloads.encodeList(mounts),
+            portsJson = ContainerPayloads.encodeIntList(ports),
+            dockerId = randomDockerId(),
         )
         dao.upsertContainer(entity)
         emitEvent("create", entity)
@@ -228,11 +241,17 @@ class ContainerRepository(
                     File(rootfs, bind.containerPath.trimStart('/')).mkdirs()
                 }
 
-                // compose 服务可能指定了 command / environment（方案 §3.1）；未指定则回落镜像默认入口
-                val command = ContainerPayloads.commandOf(container).ifEmpty { defaultCommand(rootfs) }
-                // OCI WorkingDir（docker 语义）：镜像声明了 cwd 就用它（halo 的相对路径 jar），
-                // 否则回落引擎默认根目录；终端会话仍用根目录（login shell 自行落 home）
-                val workdir = ImageDefaultEntry.workingDirFromConfig(File(rootfs.parentFile, "config"))
+                val rawCommand = ContainerPayloads.commandOf(container).ifEmpty { defaultCommand(rootfs) }
+                val resolvedCommand = resolveCommand(rootfs, rawCommand)
+                val isTtyMode = DockerWriteState.isTty(id)
+                val command = if (isTtyMode && resolvedCommand.firstOrNull() in listOf("/bin/sh", "sh", "/bin/bash", "bash") && !resolvedCommand.contains("-i")) {
+                    listOf(resolvedCommand[0], "-i") + resolvedCommand.drop(1)
+                } else {
+                    resolvedCommand
+                }
+                // OCI WorkingDir（docker 语义）：显式设置 (-w) < 镜像声明 cwd < 引擎默认根目录
+                val workdir = DockerWriteState.getWorkdir(id)?.takeIf { it.isNotBlank() }
+                    ?: ImageDefaultEntry.workingDirFromConfig(File(rootfs.parentFile, "config"))
                     ?: DEFAULT_WORKDIR
                 val spec = runtime.launch(
                     rootfs = rootfs,
@@ -254,6 +273,10 @@ class ContainerRepository(
                 // （如 halo 的 /opt/java/openjdk/bin）被引擎标准 PATH 覆盖会让入口脚本 exec java not found
                 val userEnv = ContainerPayloads.environmentOf(container)
                 val engineEnv = spec.environment.toMutableMap()
+                if (isTtyMode) {
+                    engineEnv["TERM"] = "xterm-256color"
+                    engineEnv["PS1"] = "/ # "
+                }
                 (userEnv["PATH"] ?: imageEnv["PATH"])?.let { engineEnv["PATH"] = it }
                 val environment = imageEnv + userEnv + engineEnv
                 val pid = manager.start(id, spec.argv, environment)
@@ -339,6 +362,36 @@ class ContainerRepository(
     /** 运行中容器的宿主 pid（Docker /containers/{id}/top 用）。 */
     fun pidOf(id: String): Int? = manager.pidOf(id)
 
+    /** Reads real resident memory (VmRSS) in bytes from `/proc/<pid>/status` for a running container. */
+    fun memoryBytesOf(id: String): Long {
+        val pid = manager.pidOf(id) ?: return 0L
+        val status = runCatching { File("/proc/$pid/status").readText() }.getOrNull() ?: return 0L
+        return parseVmRssBytes(status)
+    }
+
+    /** Lists real named volume directories stored under `engineDir/volumes`. */
+    fun listVolumes(): List<File> =
+        File(engineDir, "volumes")
+            .listFiles()
+            ?.filter { it.isDirectory }
+            ?.sortedBy { it.name }
+            .orEmpty()
+
+    /** Returns the directory for a named volume under `engineDir/volumes`. */
+    fun getVolumeDir(name: String, createIfMissing: Boolean = true): File {
+        AppLogger.i(TAG, "getVolumeDir name=$name createIfMissing=$createIfMissing")
+        val dir = NamedVolumes.volumeDirFor(engineDir, name)
+        if (createIfMissing) dir.mkdirs()
+        return dir
+    }
+
+    /** Removes a named volume directory. */
+    fun removeVolume(name: String): Boolean {
+        AppLogger.i(TAG, "removeVolume name=$name")
+        val dir = NamedVolumes.volumeDirFor(engineDir, name)
+        return if (dir.exists()) dir.deleteRecursively() else false
+    }
+
     // ------------------------------------------------------------ Docker 兼容（M9）
 
     /**
@@ -358,7 +411,12 @@ class ContainerRepository(
         val all = dao.observeContainers().first()
         all.firstOrNull { it.dockerId == ref }?.let { return@withContext it }
         all.firstOrNull { it.name == ref }?.let { return@withContext it }
-        if (ref.length >= 4) all.firstOrNull { it.dockerId?.startsWith(ref) == true } else null
+        if (ref.length >= 4) {
+            all.firstOrNull { it.dockerId?.startsWith(ref) == true }
+                ?: all.firstOrNull { it.id.startsWith(ref) }
+        } else {
+            null
+        }
     }
 
     /** 惰性生成 64 hex dockerId 并落库（DB v3 列；旧记录首次访问时补齐）。 */
@@ -414,6 +472,7 @@ class ContainerRepository(
             status = ContainerStatus.CREATED,
             createdAt = System.currentTimeMillis(),
             portsJson = ContainerPayloads.encodeIntList(httpPorts.distinct().sorted()),
+            dockerId = randomDockerId(),
         )
         val entity = base.copy(
             name = containerName,
@@ -574,6 +633,43 @@ class ContainerRepository(
     }
 
     /**
+     * Resolves container command against the guest rootfs directories.
+     * If relative (e.g. "pwd", "ls", "env"), resolves to absolute path inside rootfs
+     * to avoid relying on host lookup. Wraps commands starting with "-" in /bin/sh.
+     */
+    internal fun resolveCommand(rootfs: File, command: List<String>): List<String> {
+        AppLogger.i(TAG, "resolveCommand rootfs=${rootfs.name} command=$command")
+        if (command.isEmpty()) return defaultCommand(rootfs)
+        val first = command.first().trim()
+        if (first.startsWith("-")) {
+            return if (ProotRuntime.hasShell(rootfs)) {
+                listOf("/bin/sh") + command
+            } else {
+                command
+            }
+        }
+        if (first.startsWith("/")) return command
+        val candidatePaths = listOf(
+            "bin/$first",
+            "usr/bin/$first",
+            "usr/local/bin/$first",
+            "sbin/$first",
+            "usr/sbin/$first",
+        )
+        for (rel in candidatePaths) {
+            val file = File(rootfs, rel)
+            if (file.exists() || hasRootfsFile(rootfs, rel)) {
+                return listOf("/$rel") + command.drop(1)
+            }
+        }
+        return if (ProotRuntime.hasShell(rootfs)) {
+            listOf("/bin/sh", "-c", command.joinToString(" "))
+        } else {
+            command
+        }
+    }
+
+    /**
      * 状态校正（M6）：App 进程重启后运行表为空，DB 中残留的 RUNNING 是僵尸状态，
      * 启动时统一校正为 STOPPED。
      */
@@ -649,5 +745,11 @@ class ContainerRepository(
 
         /** 连续自动重启上限（防 crash loop 空耗电；docker 无上限，移动端取舍）。 */
         const val MAX_RESTART_ATTEMPTS = 5
+
+        private val VM_RSS_REGEX = Regex("""(?m)^VmRSS:\s*(\d+)\s*kB""")
+
+        /** Parses `VmRSS` (in kB) from Linux `/proc/<pid>/status` and returns bytes. */
+        internal fun parseVmRssBytes(procStatus: String): Long =
+            VM_RSS_REGEX.find(procStatus)?.groupValues?.get(1)?.toLongOrNull()?.times(1024L) ?: 0L
     }
 }

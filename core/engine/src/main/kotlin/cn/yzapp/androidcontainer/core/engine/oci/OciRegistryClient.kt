@@ -199,9 +199,14 @@ class OciRegistryClient(
         }
         resp.use { r ->
             if (!r.isSuccessful) {
+                val hint = when (r.code) {
+                    401 -> " (unauthorized or image does not exist)"
+                    404 -> " (image not found)"
+                    else -> ""
+                }
                 throw EngineException(
                     EngineErrorCode.MIRROR_UNAVAILABLE,
-                    "Manifest $reference on $host -> HTTP ${r.code}",
+                    "Manifest $reference on $host -> HTTP ${r.code}$hint",
                 )
             }
             return r.body?.string() ?: throw manifestError(ref, "empty manifest body")
@@ -224,8 +229,8 @@ class OciRegistryClient(
 
     /**
      * 按 WWW-Authenticate 换匿名 token。
-     * realm 改写：镜像源返回的 realm 若指向上游（如 auth.docker.io），
-     * 保留路径、把主机与协议改写为当前镜像源（方案 §3.2）。
+     * 先改写 realm 为当前镜像源；若镜像源未反代 /token（如返回 404）且原始 realm 主机不同，
+     * 立即回退到原始 realm，避免在不存在的本地镜像或未托管 token 端点的源上空等数十秒。
      */
     private fun obtainToken(wwwAuthenticate: String?, ref: ImageRef): String {
         if (wwwAuthenticate.isNullOrBlank() || !wwwAuthenticate.startsWith("Bearer")) {
@@ -239,25 +244,53 @@ class OciRegistryClient(
         val realm = params["realm"]
             ?: throw EngineException(EngineErrorCode.MIRROR_UNAVAILABLE, "Bearer challenge missing realm")
         val service = params["service"] ?: ""
-        val rewritten = realm.toHttpUrl().newBuilder()
+        val originalRealmUrl = realm.toHttpUrl()
+        val rewritten = originalRealmUrl.newBuilder()
             .scheme(baseUrl.scheme)
             .host(baseUrl.host)
             .port(baseUrl.port)
             .build()
-        val tokenUrl = rewritten.newBuilder()
+        val mirrorTokenUrl = rewritten.newBuilder()
             .addQueryParameter("service", service)
             .addQueryParameter("scope", "repository:${ref.apiRepo}:pull")
             .build()
+        val mirrorResult = requestToken(mirrorTokenUrl)
+        if (mirrorResult is TokenResult.Success) return mirrorResult.token
+        val mirrorFailure = mirrorResult as TokenResult.Failure
+
+        val differentHost = !originalRealmUrl.host.equals(baseUrl.host, ignoreCase = true) ||
+            originalRealmUrl.port != baseUrl.port
+        if (differentHost && mirrorFailure.httpCode == 404) {
+            val upstreamTokenUrl = originalRealmUrl.newBuilder()
+                .addQueryParameter("service", service)
+                .addQueryParameter("scope", "repository:${ref.apiRepo}:pull")
+                .build()
+            val upstreamResult = runCatching { requestToken(upstreamTokenUrl) }.getOrNull()
+            if (upstreamResult is TokenResult.Success) return upstreamResult.token
+            if (upstreamResult is TokenResult.Failure) {
+                throw EngineException(EngineErrorCode.MIRROR_UNAVAILABLE, upstreamResult.message)
+            }
+        }
+        throw EngineException(EngineErrorCode.MIRROR_UNAVAILABLE, mirrorFailure.message)
+    }
+
+    private sealed interface TokenResult {
+        data class Success(val token: String) : TokenResult
+        data class Failure(val message: String, val httpCode: Int? = null) : TokenResult
+    }
+
+    private fun requestToken(tokenUrl: okhttp3.HttpUrl): TokenResult {
         val resp = executeOrThrow(httpClient.newCall(Request.Builder().url(tokenUrl).build()))
         resp.use { r ->
             if (!r.isSuccessful) {
-                throw EngineException(EngineErrorCode.MIRROR_UNAVAILABLE, "Token request -> HTTP ${r.code}")
+                return TokenResult.Failure("Token request -> HTTP ${r.code}", r.code)
             }
-            val body = r.body?.string() ?: throw EngineException(EngineErrorCode.MIRROR_UNAVAILABLE, "Token: empty body")
+            val body = r.body?.string() ?: return TokenResult.Failure("Token: empty body", r.code)
             val json = Json.parseToJsonElement(body).jsonObject
-            return json["token"]?.jsonPrimitive?.content
+            val token = json["token"]?.jsonPrimitive?.content
                 ?: json["access_token"]?.jsonPrimitive?.content
-                ?: throw EngineException(EngineErrorCode.MIRROR_UNAVAILABLE, "Token response missing token field")
+                ?: return TokenResult.Failure("Token response missing token field", r.code)
+            return TokenResult.Success(token)
         }
     }
 
@@ -295,8 +328,8 @@ class OciRegistryClient(
         const val MANIFEST_LIST_OCI = "application/vnd.oci.image.index.v1+json"
         const val MANIFEST_LIST_DOCKER = "application/vnd.docker.distribution.manifest.list.v2+json"
 
-        /** token 请求重试次数与退避基数（部分镜像源 token 端点间歇性 404/限流，窗口较长）。 */
-        const val TOKEN_ATTEMPTS = 4
-        const val TOKEN_RETRY_DELAY_MS = 10_000L
+        /** token 请求重试次数与退避基数（缩短等待避免不存在镜像长时间阻塞 pullMutex）。 */
+        const val TOKEN_ATTEMPTS = 2
+        const val TOKEN_RETRY_DELAY_MS = 2_000L
     }
 }

@@ -67,9 +67,10 @@ class RemoteHttpServer(
     )
     private var webEngine: EmbeddedServer<*, *>? = null
     private var dockerEngine: EmbeddedServer<*, *>? = null
+    private var dockerProxy: DockerTcpHijackProxy? = null
 
     val isWebRunning: Boolean get() = webEngine != null
-    val isDockerRunning: Boolean get() = dockerEngine != null
+    val isDockerRunning: Boolean get() = dockerProxy != null || dockerEngine != null
 
     /**
      * 启动 Web/API 实例（重复调用先停旧实例）。绑定失败抛异常。
@@ -96,11 +97,28 @@ class RemoteHttpServer(
      */
     fun startDocker(port: Int, bindLan: Boolean = false) {
         stopDocker()
-        val engine = engineScope.embeddedServer(CIO, host = if (bindLan) "0.0.0.0" else "127.0.0.1", port = port) {
+        val bindHost = if (bindLan) "0.0.0.0" else "127.0.0.1"
+        val internalPort = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        // Bind public Docker port first so BindException surfaces immediately to caller.
+        val proxy = DockerTcpHijackProxy(
+            host = bindHost,
+            port = port,
+            backendPort = internalPort,
+            containers = containers,
+        )
+        val engine = engineScope.embeddedServer(CIO, host = "127.0.0.1", port = internalPort) {
             dockerModule()
         }
-        engine.start(wait = false)
+        try {
+            engine.start(wait = false)
+            proxy.start()
+        } catch (e: Throwable) {
+            proxy.close()
+            runCatching { engine.stop(200, 500) }
+            throw e
+        }
         dockerEngine = engine
+        dockerProxy = proxy
     }
 
     fun stopWeb() {
@@ -109,6 +127,8 @@ class RemoteHttpServer(
     }
 
     fun stopDocker() {
+        dockerProxy?.close()
+        dockerProxy = null
         dockerEngine?.stop(500, 1000)
         dockerEngine = null
     }
@@ -194,9 +214,10 @@ class RemoteHttpServer(
         routing {
             dockerApi(images, containers)
             dockerWriteRoutes(images, containers, scope)
-            // 版本协商（m8_m9 §4.2-3）：声明 v1.43，但任意 /v1.4x 路径均可路由
+            // 版本协商（m8_m9 §4.2-3）：声明 v1.43，任意 /v1.4x 路径均须同时挂载读与写路由
             route("/v{apiVersion}") {
                 dockerApi(images, containers)
+                dockerWriteRoutes(images, containers, scope)
             }
         }
     }
@@ -318,7 +339,8 @@ class RemoteHttpServer(
                 }
                 call.respondError(status, "[${cause.code}] ${scrubHostPaths(cause.message)}")
             }
-            exception<Throwable> { call, _ ->
+            exception<Throwable> { call, cause ->
+                AppLogger.e("RemoteHttpServer", "unhandled error on ${call.request.httpMethod.value} ${call.request.path()}", cause)
                 // 未知异常不回显 cause.toString()（可能含路径/内部细节），只给类别
                 call.respondError(HttpStatusCode.InternalServerError, "internal error, see device logcat")
             }

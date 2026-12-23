@@ -1,0 +1,1243 @@
+diff --git a/core/data/src/main/kotlin/cn/yzapp/androidcontainer/core/data/ContainerRepository.kt b/core/data/src/main/kotlin/cn/yzapp/androidcontainer/core/data/ContainerRepository.kt
+index d22f7b4..86d5ff1 100644
+--- a/core/data/src/main/kotlin/cn/yzapp/androidcontainer/core/data/ContainerRepository.kt
++++ b/core/data/src/main/kotlin/cn/yzapp/androidcontainer/core/data/ContainerRepository.kt
+@@ -175,6 +175,7 @@ class ContainerRepository(
+             createdAt = System.currentTimeMillis(),
+             // docker create 的 Cmd 必须落库，否则启动时静默回落镜像默认入口（审查 P1-16）
+             cmdJson = ContainerPayloads.encodeList(entryCommand),
++            dockerId = randomDockerId(),
+         )
+         dao.upsertContainer(entity)
+         emitEvent("create", entity)
+@@ -358,7 +359,12 @@ class ContainerRepository(
+         val all = dao.observeContainers().first()
+         all.firstOrNull { it.dockerId == ref }?.let { return@withContext it }
+         all.firstOrNull { it.name == ref }?.let { return@withContext it }
+-        if (ref.length >= 4) all.firstOrNull { it.dockerId?.startsWith(ref) == true } else null
++        if (ref.length >= 4) {
++            all.firstOrNull { it.dockerId?.startsWith(ref) == true }
++                ?: all.firstOrNull { it.id.startsWith(ref) }
++        } else {
++            null
++        }
+     }
+ 
+     /** 惰性生成 64 hex dockerId 并落库（DB v3 列；旧记录首次访问时补齐）。 */
+@@ -414,6 +420,7 @@ class ContainerRepository(
+             status = ContainerStatus.CREATED,
+             createdAt = System.currentTimeMillis(),
+             portsJson = ContainerPayloads.encodeIntList(httpPorts.distinct().sorted()),
++            dockerId = randomDockerId(),
+         )
+         val entity = base.copy(
+             name = containerName,
+diff --git a/core/data/src/main/kotlin/cn/yzapp/androidcontainer/core/data/ImageRepository.kt b/core/data/src/main/kotlin/cn/yzapp/androidcontainer/core/data/ImageRepository.kt
+index 459b74a..ce52ecb 100644
+--- a/core/data/src/main/kotlin/cn/yzapp/androidcontainer/core/data/ImageRepository.kt
++++ b/core/data/src/main/kotlin/cn/yzapp/androidcontainer/core/data/ImageRepository.kt
+@@ -107,8 +107,17 @@ class ImageRepository(
+                     )
+                     )
+                 throw e
++            } catch (e: kotlinx.coroutines.CancellationException) {
++                throw e
+             } catch (e: Exception) {
+                 AppLogger.w(TAG, "pull failed ref=$refRaw", e)
++                _pullStates.value = _pullStates.value + (
++                    refRaw to PullProgress(
++                        imageRef = refRaw,
++                        stage = PullStage.FAILED,
++                        message = e.message ?: e.javaClass.simpleName,
++                    )
++                    )
+                 throw e
+             } catch (e: Throwable) {
+                 // Error（如 UnsatisfiedLinkError）不属于 Exception，若不在此落日志
+diff --git a/core/engine/src/main/kotlin/cn/yzapp/androidcontainer/core/engine/proot/ContainerManager.kt b/core/engine/src/main/kotlin/cn/yzapp/androidcontainer/core/engine/proot/ContainerManager.kt
+index a741fd4..a624925 100644
+--- a/core/engine/src/main/kotlin/cn/yzapp/androidcontainer/core/engine/proot/ContainerManager.kt
++++ b/core/engine/src/main/kotlin/cn/yzapp/androidcontainer/core/engine/proot/ContainerManager.kt
+@@ -187,12 +187,11 @@ class ContainerManager(
+             raf.seek(byteOffset)
+             ByteArray(readLen.toInt()).also { raf.readFully(it) }
+         }
+-        val text = String(bytes, Charsets.UTF_8)
+-        val lastNewline = text.lastIndexOf('\n')
+-        if (lastNewline < 0) return LogChunk(byteOffset, emptyList())
+-        val complete = text.substring(0, lastNewline)
++        val lastNewlineByte = bytes.indexOfLast { it == '\n'.code.toByte() }
++        if (lastNewlineByte < 0) return LogChunk(byteOffset, emptyList())
++        val complete = String(bytes, 0, lastNewlineByte, Charsets.UTF_8)
+         return LogChunk(
+-            nextOffset = byteOffset + lastNewline + 1,
++            nextOffset = byteOffset + lastNewlineByte + 1,
+             lines = complete.split('\n').filter { it.isNotEmpty() || complete.length > 1 },
+         )
+     }
+diff --git a/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/DockerJson.kt b/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/DockerJson.kt
+index 877bbb9..27c5123 100644
+--- a/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/DockerJson.kt
++++ b/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/DockerJson.kt
+@@ -155,13 +155,90 @@ internal object DockerJson {
+         }
+     }
+ 
+-    /** /images/json 条目（docker images）。 */
++    /** Normalize image ref to always include a tag when no digest is present. */
++    fun repoTag(ref: String): String {
++        val trimmed = ref.trim()
++        if (trimmed.contains('@')) return trimmed
++        val lastSegment = trimmed.substringAfterLast('/')
++        return if (lastSegment.contains(':')) trimmed else "$trimmed:latest"
++    }
++
++    /**
++     * Resolve `fromImage` and `tag` query parameters from POST /images/create.
++     * Handles registry ports (e.g. `localhost:5000/app`), already-tagged refs
++     * (e.g. `alpine:3.20` with `tag=3.20`), and digest refs (`repo@sha256:...`).
++     */
++    fun resolvePullRef(fromImage: String, tag: String?): String {
++        val cleanImage = fromImage.trim()
++        val cleanTag = tag?.trim()?.takeIf { it.isNotEmpty() }
++        if (cleanImage.contains('@')) return cleanImage
++        val lastSegment = cleanImage.substringAfterLast('/')
++        if (lastSegment.contains(':')) return cleanImage
++        return "$cleanImage:${cleanTag ?: "latest"}"
++    }
++
++    /**
++     * Decode image path segments (supports multi-segment names like `ghcr.io/org/app:1.0`
++     * and percent-encoded `%2F` / `%3A` without altering `+`).
++     */
++    fun decodeImagePath(segments: List<String>): String =
++        segments.joinToString("/") { decodePercent(it) }.trim()
++
++    private fun decodePercent(input: String): String {
++        if (!input.contains('%')) return input
++        val out = java.io.ByteArrayOutputStream(input.length)
++        var i = 0
++        while (i < input.length) {
++            val ch = input[i]
++            if (ch == '%' && i + 2 < input.length) {
++                val hi = input[i + 1].digitToIntOrNull(16)
++                val lo = input[i + 2].digitToIntOrNull(16)
++                if (hi != null && lo != null) {
++                    out.write((hi shl 4) or lo)
++                    i += 3
++                    continue
++                }
++            }
++            val bytes = ch.toString().toByteArray(Charsets.UTF_8)
++            out.write(bytes, 0, bytes.size)
++            i++
++        }
++        return String(out.toByteArray(), Charsets.UTF_8)
++    }
++
++    /** Match an image in inventory by exact ref, normalized tag, `:latest` fallback, or sha256 Id/prefix. */
++    fun findImageForDocker(images: List<ImageEntity>, rawRef: String): ImageEntity? {
++        val ref = rawRef.trim()
++        if (ref.isEmpty()) return null
++        images.firstOrNull { it.ref == ref }?.let { return it }
++        images.firstOrNull { repoTag(it.ref) == ref }?.let { return it }
++        if (!ref.contains('@') && !ref.substringAfterLast('/').contains(':')) {
++            images.firstOrNull { it.ref == "$ref:latest" }?.let { return it }
++        }
++        val cleanId = ref.removePrefix("sha256:")
++        images.firstOrNull { imageId(it.ref) == ref }?.let { return it }
++        if (cleanId.length >= 12) {
++            images.firstOrNull { imageId(it.ref).removePrefix("sha256:").startsWith(cleanId) }?.let { return it }
++        }
++        return null
++    }
++
++    /** POSIX single-quote join for docker exec command arrays containing spaces or shell metacharacters. */
++    fun shellJoin(args: List<String>): String = args.joinToString(" ") { arg ->
++        if (arg.isNotEmpty() && arg.all { it.isLetterOrDigit() || it in "_-./:=@+,%" }) {
++            arg
++        } else {
++            "'" + arg.replace("'", "'\"'\"'") + "'"
++        }
++    }
++
++    /** /images/json 条目（docker images）。Docker API 要求 Created 为 Unix 秒。 */
+     fun imageSummary(e: ImageEntity): JsonObject = buildJsonObject {
+         put("Id", imageId(e.ref))
+         put("ParentId", "")
+-        put("RepoTags", buildJsonArray { add(JsonPrimitive(e.ref)) })
++        put("RepoTags", buildJsonArray { add(JsonPrimitive(repoTag(e.ref))) })
+         put("RepoDigests", buildJsonArray { })
+-        put("Created", e.createdAt)
++        put("Created", e.createdAt / 1000)
+         put("Size", e.sizeBytes)
+         put("VirtualSize", e.sizeBytes)
+         put("SharedSize", 0)
+@@ -169,13 +246,38 @@ internal object DockerJson {
+         put("Containers", -1)
+     }
+ 
+-    /** /system/df 的 Images 空间汇总（docker system df）。 */
++    /** /images/{name}/json（docker image inspect）。 */
++    fun imageInspect(e: ImageEntity): JsonObject = buildJsonObject {
++        put("Id", imageId(e.ref))
++        put("RepoTags", buildJsonArray { add(JsonPrimitive(repoTag(e.ref))) })
++        put("RepoDigests", buildJsonArray { })
++        put("Parent", "")
++        put("Comment", "")
++        put("Created", rfc3339(e.createdAt))
++        put("Container", "")
++        put("DockerVersion", SERVER_VERSION)
++        put("Author", "")
++        put("Config", buildJsonObject {
++            put("Env", buildJsonArray { })
++            put("Cmd", buildJsonArray { })
++            put("WorkingDir", "/")
++            put("Labels", buildJsonObject { })
++        })
++        put("Architecture", arch())
++        put("Os", "linux")
++        put("Size", e.sizeBytes)
++        put("VirtualSize", e.sizeBytes)
++        put("GraphDriver", buildJsonObject { put("Name", "proot"); put("Data", buildJsonObject { }) })
++        put("RootFS", buildJsonObject { put("Type", "layers"); put("Layers", buildJsonArray { }) })
++    }
++
++    /** /system/df 的 Images 空间汇总（docker system df）。Docker API 要求 Created 为 Unix 秒。 */
+     fun imageDf(e: ImageEntity, containersUsing: Int): JsonObject = buildJsonObject {
+         put("Id", imageId(e.ref))
+         put("ParentId", "")
+-        put("RepoTags", buildJsonArray { add(JsonPrimitive(e.ref)) })
++        put("RepoTags", buildJsonArray { add(JsonPrimitive(repoTag(e.ref))) })
+         put("RepoDigests", buildJsonArray { })
+-        put("Created", e.createdAt)
++        put("Created", e.createdAt / 1000)
+         put("Size", e.sizeBytes)
+         put("SharedSize", 0)
+         put("VirtualSize", e.sizeBytes)
+diff --git a/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/DockerRoutes.kt b/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/DockerRoutes.kt
+index 73e1d10..2da41b2 100644
+--- a/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/DockerRoutes.kt
++++ b/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/DockerRoutes.kt
+@@ -9,23 +9,34 @@ import io.ktor.server.response.respondBytesWriter
+ import io.ktor.server.response.respondText
+ import io.ktor.server.routing.Route
+ import io.ktor.server.routing.get
++import io.ktor.server.routing.head
+ import io.ktor.utils.io.ByteWriteChannel
+ import io.ktor.utils.io.writeFully
+ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.first
+ import kotlinx.coroutines.flow.map
+ import kotlinx.coroutines.flow.merge
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.JsonArray
++import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.JsonPrimitive
+ import kotlinx.serialization.json.buildJsonArray
+ import kotlinx.serialization.json.buildJsonObject
++import kotlinx.serialization.json.jsonObject
+ import kotlinx.serialization.json.put
+ 
+ /**
+  * Docker Engine API 只读兼容层（M9 阶段一，m8_m9 §4.1）。
+  * 无 header 鉴权（docker CLI 无法带 header），依赖独立端口 + 用户明示开启。
+- * 写操作（run/stop/rm/pull/exec）为阶段二。
++ * 写操作（run/stop/rm/pull/exec）见 DockerWriteRoutes。
+  */
+ internal fun Route.dockerApi(images: ImageRepository, containers: ContainerRepository) {
+ 
++    head("/_ping") {
++        call.response.dockerHeaders()
++        call.respondText("", ContentType.Text.Plain, HttpStatusCode.OK)
++    }
++
+     get("/_ping") {
+         call.response.dockerHeaders()
+         call.respondText("OK", ContentType.Text.Plain)
+@@ -91,13 +102,31 @@ internal fun Route.dockerApi(images: ImageRepository, containers: ContainerRepos
+ 
+     get("/containers/json") {
+         call.response.dockerHeaders()
+-        // all=0（默认）只回运行中；filters/limit 暂不实现（阶段一只读子集）
+         val showAll = call.request.queryParameters["all"] == "1" ||
+             call.request.queryParameters["all"] == "true"
++        val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.takeIf { it > 0 }
++        val filters = parseDockerFilters(call.request.queryParameters["filters"])
+         val snapshot = containers.observeContainers().first()
+-        val list = snapshot
+-            .filter { showAll || containers.isRunning(it.id) }
+-            .map { c -> DockerJson.containerSummary(c, containers.isRunning(c.id)) }
++        val filtered = snapshot
++            .map { c -> containers.resolveForDocker(c.id) ?: c }
++            .filter { c ->
++                val running = containers.isRunning(c.id)
++                val statusFilter = filters["status"]
++                val matchesShowAll = showAll || running || !statusFilter.isNullOrEmpty()
++                val summaryState = when {
++                    running -> "running"
++                    c.status == cn.yzapp.androidcontainer.core.model.ContainerStatus.CREATED -> "created"
++                    else -> "exited"
++                }
++                val id = c.dockerId ?: c.id
++                matchesShowAll &&
++                    (statusFilter.isNullOrEmpty() || summaryState in statusFilter) &&
++                    (filters["name"].isNullOrEmpty() || filters["name"]!!.any { c.name.contains(it.trimStart('/')) }) &&
++                    (filters["id"].isNullOrEmpty() || filters["id"]!!.any { id.startsWith(it) || c.id.startsWith(it) }) &&
++                    (filters["ancestor"].isNullOrEmpty() || filters["ancestor"]!!.any { c.imageRef == it || DockerJson.repoTag(c.imageRef) == it })
++            }
++        val limited = if (limit != null) filtered.take(limit) else filtered
++        val list = limited.map { c -> DockerJson.containerSummary(c, containers.isRunning(c.id)) }
+         call.respondText(
+             buildJsonArray { list.forEach { add(it) } }.toString(),
+             DockerJson.JSON,
+@@ -122,6 +151,7 @@ internal fun Route.dockerApi(images: ImageRepository, containers: ContainerRepos
+     }
+ 
+     get("/containers/{id}/top") {
++        call.response.dockerHeaders()
+         val entity = containers.resolveForDocker(call.parameters["id"] ?: "")
+             ?: return@get call.respondDockerError(
+                 HttpStatusCode.NotFound,
+@@ -137,17 +167,17 @@ internal fun Route.dockerApi(images: ImageRepository, containers: ContainerRepos
+         call.respondText(
+             buildJsonObject {
+                 put("Titles", buildJsonArray {
+-                    add(kotlinx.serialization.json.JsonPrimitive("PID"))
+-                    add(kotlinx.serialization.json.JsonPrimitive("USER"))
+-                    add(kotlinx.serialization.json.JsonPrimitive("TIME"))
+-                    add(kotlinx.serialization.json.JsonPrimitive("COMMAND"))
++                    add(JsonPrimitive("PID"))
++                    add(JsonPrimitive("USER"))
++                    add(JsonPrimitive("TIME"))
++                    add(JsonPrimitive("COMMAND"))
+                 })
+                 put("Processes", buildJsonArray {
+                     add(buildJsonArray {
+-                        add(kotlinx.serialization.json.JsonPrimitive(pid.toString()))
+-                        add(kotlinx.serialization.json.JsonPrimitive("root"))
+-                        add(kotlinx.serialization.json.JsonPrimitive("00:00:00"))
+-                        add(kotlinx.serialization.json.JsonPrimitive(command))
++                        add(JsonPrimitive(pid.toString()))
++                        add(JsonPrimitive("root"))
++                        add(JsonPrimitive("00:00:00"))
++                        add(JsonPrimitive(command))
+                     })
+                 })
+             }.toString(),
+@@ -156,21 +186,25 @@ internal fun Route.dockerApi(images: ImageRepository, containers: ContainerRepos
+     }
+ 
+     get("/containers/{id}/logs") {
++        call.response.dockerHeaders()
+         val entity = containers.resolveForDocker(call.parameters["id"] ?: "")
+             ?: return@get call.respondDockerError(
+                 HttpStatusCode.NotFound,
+                 "No such container: ${call.parameters["id"]}",
+             )
+-        val follow = call.request.queryParameters["follow"] == "1"
++        val follow = call.request.queryParameters["follow"] == "1" ||
++            call.request.queryParameters["follow"] == "true"
++        val tail = call.request.queryParameters["tail"]?.toIntOrNull()?.takeIf { it >= 0 }
+         val internalId = entity.id
+         call.respondBytesWriter(contentType = ContentType.parse("application/vnd.docker.multiplexed-stream")) {
+             if (follow) {
+-                followLogs(internalId, containers)
++                followContainerLogs(internalId, containers)
+             } else {
+-                // 非跟随：整读一次（每次启动重写语义）
+-                val lines = containers.readLog(internalId)
++                // 非跟随：整读一次（每次启动重写语义），支持 tail 裁剪
++                val allLines = containers.readLog(internalId)
++                val lines = if (tail != null) allLines.takeLast(tail) else allLines
+                 if (lines.isNotEmpty()) {
+-                    writeStreamFrame(lines.joinToString("\n", postfix = "\n").toByteArray())
++                    writeDockerStreamFrame(lines.joinToString("\n", postfix = "\n").toByteArray())
+                 }
+             }
+         }
+@@ -178,13 +212,38 @@ internal fun Route.dockerApi(images: ImageRepository, containers: ContainerRepos
+ 
+     get("/images/json") {
+         call.response.dockerHeaders()
+-        val snapshot = images.inventory.first()
++        val filters = parseDockerFilters(call.request.queryParameters["filters"])
++        val refFilter = filters["reference"]
++        val snapshot = images.inventory.first().filter { img ->
++            refFilter.isNullOrEmpty() || refFilter.any { pattern ->
++                img.ref == pattern || DockerJson.repoTag(img.ref) == pattern || img.repo == pattern
++            }
++        }
+         call.respondText(
+             buildJsonArray { snapshot.forEach { add(DockerJson.imageSummary(it)) } }.toString(),
+             DockerJson.JSON,
+         )
+     }
+ 
++    // docker image inspect：支持含斜杠的镜像名（library/alpine:3.20、ghcr.io/org/app:1.0）
++    get("/images/{name...}") {
++        call.response.dockerHeaders()
++        val segments = call.parameters.getAll("name").orEmpty()
++        if (segments.size < 2 || segments.last() != "json") {
++            return@get call.respondDockerError(
++                HttpStatusCode.NotFound,
++                "page not found",
++            )
++        }
++        val ref = DockerJson.decodeImagePath(segments.dropLast(1))
++        val entity = DockerJson.findImageForDocker(images.inventory.first(), ref)
++            ?: return@get call.respondDockerError(
++                HttpStatusCode.NotFound,
++                "No such image: $ref",
++            )
++        call.respondText(DockerJson.imageInspect(entity).toString(), DockerJson.JSON)
++    }
++
+     get("/events") {
+         call.response.dockerHeaders()
+         // 容器/镜像事件流：JSON 行，客户端断开即取消
+@@ -220,6 +279,7 @@ internal fun Route.dockerApi(images: ImageRepository, containers: ContainerRepos
+         call.response.dockerHeaders()
+         val imagesSnapshot = images.inventory.first()
+         val containersSnapshot = containers.observeContainers().first()
++            .map { containers.resolveForDocker(it.id) ?: it }
+         call.respondText(
+             buildJsonObject {
+                 put("LayersSize", imagesSnapshot.sumOf { it.sizeBytes })
+@@ -246,11 +306,28 @@ internal fun Route.dockerApi(images: ImageRepository, containers: ContainerRepos
+     }
+ }
+ 
++/**
++ * 解析 Docker API `filters` 查询参数（如 `{"status":["running"]}`）。
++ */
++private fun parseDockerFilters(raw: String?): Map<String, Set<String>> {
++    if (raw.isNullOrBlank()) return emptyMap()
++    val obj = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return emptyMap()
++    val result = mutableMapOf<String, Set<String>>()
++    obj.forEach { (key, value) ->
++        when (value) {
++            is JsonArray -> result[key] = value.mapNotNull { (it as? JsonPrimitive)?.content }.toSet()
++            is JsonObject -> result[key] = value.entries.filter { (it.value as? JsonPrimitive)?.content == "true" }.map { it.key }.toSet()
++            else -> Unit
++        }
++    }
++    return result
++}
++
+ /**
+  * 日志跟随：多路复用帧格式（8 字节头 + payload，stdout/stderr 合流走 1 号流），
+  * 500ms 轮询日志文件增量；容器停止且无新增数据后收尾（与 docker logs -f 行为一致）。
+  */
+-private suspend fun ByteWriteChannel.followLogs(
++internal suspend fun ByteWriteChannel.followContainerLogs(
+     containerId: String,
+     containers: ContainerRepository,
+ ) {
+@@ -259,7 +336,7 @@ private suspend fun ByteWriteChannel.followLogs(
+     while (true) {
+         val chunk = containers.readLogFrom(containerId, offset)
+         if (chunk.lines.isNotEmpty()) {
+-            writeStreamFrame(chunk.lines.joinToString("\n", postfix = "\n").toByteArray())
++            writeDockerStreamFrame(chunk.lines.joinToString("\n", postfix = "\n").toByteArray())
+             offset = chunk.nextOffset
+             idleAfterExit = 0
+         }
+@@ -271,7 +348,7 @@ private suspend fun ByteWriteChannel.followLogs(
+ }
+ 
+ /** 写一帧 Docker 多路复用流：[STREAM_TYPE, 0, 0, 0, SIZE...] + payload。 */
+-private suspend fun ByteWriteChannel.writeStreamFrame(payload: ByteArray) {
++internal suspend fun ByteWriteChannel.writeDockerStreamFrame(payload: ByteArray) {
+     val header = ByteArray(8)
+     header[0] = 1 // stdout
+     val len = payload.size
+diff --git a/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/DockerWriteRoutes.kt b/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/DockerWriteRoutes.kt
+index 7dc78c7..62d985d 100644
+--- a/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/DockerWriteRoutes.kt
++++ b/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/DockerWriteRoutes.kt
+@@ -3,21 +3,37 @@ package cn.yzapp.androidcontainer.core.server
+ import cn.yzapp.androidcontainer.core.data.ContainerRepository
+ import cn.yzapp.androidcontainer.core.data.ImageRepository
+ import cn.yzapp.androidcontainer.core.data.RemoteAuditLog
++import cn.yzapp.androidcontainer.core.model.ContainerStatus
++import cn.yzapp.androidcontainer.core.model.EngineErrorCode
+ import cn.yzapp.androidcontainer.core.model.EngineException
+ import io.ktor.http.ContentType
++import io.ktor.http.Headers
++import io.ktor.http.HttpHeaders
+ import io.ktor.http.HttpStatusCode
++import io.ktor.http.content.OutgoingContent
++import io.ktor.http.headersOf
++import io.ktor.server.application.ApplicationCall
+ import io.ktor.server.application.call
++import io.ktor.server.response.respond
+ import io.ktor.server.response.respondBytesWriter
+ import io.ktor.server.response.respondText
+ import io.ktor.server.routing.Route
+ import io.ktor.server.routing.delete
+ import io.ktor.server.routing.get
+ import io.ktor.server.routing.post
++import io.ktor.utils.io.ByteReadChannel
+ import io.ktor.utils.io.ByteWriteChannel
++import io.ktor.utils.io.cancel
++import io.ktor.utils.io.readAvailable
+ import io.ktor.utils.io.writeFully
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.first
+ import kotlinx.coroutines.launch
+ import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.JsonArray
+ import kotlinx.serialization.json.JsonObject
+ import kotlinx.serialization.json.JsonPrimitive
+ import kotlinx.serialization.json.add
+@@ -25,14 +41,23 @@ import kotlinx.serialization.json.buildJsonArray
+ import kotlinx.serialization.json.buildJsonObject
+ import kotlinx.serialization.json.jsonObject
+ import kotlinx.serialization.json.put
++import java.io.ByteArrayOutputStream
+ import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicReference
++import kotlin.coroutines.CoroutineContext
+ 
+ /**
+  * exec 会话注册表（内存态）：POST /containers/{id}/exec 生成 execId，
+  * POST /exec/{id}/start 按 execId 找回容器与命令（Docker exec 协议两段式，m8_m9 §4.4-4）。
+  */
+ internal object ExecRegistry {
+-    data class ExecConfig(val containerId: String, val command: String, val tty: Boolean)
++    data class ExecConfig(
++        val containerId: String,
++        val command: String,
++        val tty: Boolean,
++        val attachStdin: Boolean = false,
++    )
+ 
+     /** 票据有效期（审查 P1-9）：无 TTL 的注册表可被反复 create 无限累积。 */
+     private const val TTL_MS = 60_000L
+@@ -62,37 +87,54 @@ internal object ExecRegistry {
+     }
+ }
+ 
++/** 内存态 --rm 容器集合（免 DB 迁移）。 */
++private val autoRemoveContainers: MutableSet<String> = ConcurrentHashMap.newKeySet()
++
+ /**
+  * Docker Engine API 写操作（M9 阶段二，m8_m9 §4.4）：
+- * containers create/start/stop/restart/kill/rm、images create(pull)/delete、exec、rename。
+- * proot 语义差异：kill 等价 stop（SIGTERM 先子后父）；exec 输出取自运行日志（无独立进程流）。
++ * containers create/start/stop/restart/kill/wait/attach/rm、images create(pull)/delete、exec、rename。
++ * proot 语义差异：kill 等价 stop（SIGTERM 先子后父）；exec/attach 经运行日志 + stdin 管道转发。
+  */
+ internal fun Route.dockerWriteRoutes(
+     images: ImageRepository,
+     containers: ContainerRepository,
+-    scope: kotlinx.coroutines.CoroutineScope,
++    scope: CoroutineScope,
+ ) {
+ 
+     post("/containers/create") {
+         call.response.dockerHeaders()
+         val body = parseJsonObject(call.receiveTextLimited())
+-        val imageRef = body?.string("Image")?.takeIf { it.isNotBlank() }
++        val rawImageRef = body?.string("Image")?.takeIf { it.isNotBlank() }
+             ?: return@post call.respondDockerError(HttpStatusCode.BadRequest, "field 'Image' required")
+-        val name = body.string("Name")?.takeIf { it.isNotBlank() }
+-            ?: "andc-" + java.util.UUID.randomUUID().toString().substring(0, 8)
+-        val cmd = (body?.get("Cmd") as? kotlinx.serialization.json.JsonArray)
++        // 复用本地已有镜像引用（避免 `alpine` 与 `alpine:latest` 重复拉取）
++        val existingImage = DockerJson.findImageForDocker(images.inventory.first(), rawImageRef)
++        val imageRef = existingImage?.ref ?: DockerJson.resolvePullRef(rawImageRef, null)
++        // Docker CLI 通过查询参数 `?name=<name>` 传递容器名，而非 JSON body
++        val name = call.request.queryParameters["name"]?.trim()?.trimStart('/')?.takeIf { it.isNotBlank() }
++            ?: body.string("Name")?.trim()?.trimStart('/')?.takeIf { it.isNotBlank() }
++            ?: ("andc-" + java.util.UUID.randomUUID().toString().substring(0, 8))
++        val cmd = (body["Cmd"] as? JsonArray)
+             ?.mapNotNull { (it as? JsonPrimitive)?.content }
+             ?: emptyList()
++        val autoRemove = (body["HostConfig"] as? JsonObject)?.boolean("AutoRemove") == true
+         val entity = try {
+             containers.create(name, imageRef, cmd)
+         } catch (e: EngineException) {
+-            return@post call.respondDockerError(HttpStatusCode.BadRequest, e.message ?: "create failed")
++            val status = if (e.code == EngineErrorCode.IMAGE_MISSING) {
++                HttpStatusCode.NotFound
++            } else {
++                HttpStatusCode.BadRequest
++            }
++            return@post call.respondDockerError(status, scrubHostPaths(e.message ?: "create failed"))
++        }
++        if (autoRemove) {
++            autoRemoveContainers.add(entity.id)
+         }
+         RemoteAuditLog.record("docker", "create", "${entity.name} (${entity.imageRef})")
+         call.respondText(
+             buildJsonObject {
+                 put("Id", entity.dockerId ?: entity.id)
+-                put("Warnings", kotlinx.serialization.json.buildJsonArray { })
++                put("Warnings", buildJsonArray { })
+             }.toString(),
+             DockerJson.JSON,
+             HttpStatusCode.Created,
+@@ -100,48 +142,170 @@ internal fun Route.dockerWriteRoutes(
+     }
+ 
+     post("/containers/{id}/start") {
++        call.response.dockerHeaders()
+         val entity = containers.resolveForDocker(call.parameters["id"] ?: "")
+             ?: return@post call.respondDockerError(HttpStatusCode.NotFound, "No such container: ${call.parameters["id"]}")
+-        containers.start(entity.id)
++        try {
++            containers.start(entity.id)
++        } catch (e: EngineException) {
++            val status = if (e.code == EngineErrorCode.IMAGE_MISSING) {
++                HttpStatusCode.NotFound
++            } else {
++                HttpStatusCode.InternalServerError
++            }
++            return@post call.respondDockerError(status, scrubHostPaths(e.message ?: "start failed"))
++        }
+         RemoteAuditLog.record("docker", "start", entity.name)
+-        call.respondText("", ContentType.Text.Plain)
++        call.respondText("", ContentType.Text.Plain, HttpStatusCode.NoContent)
+     }
+ 
+     post("/containers/{id}/stop") {
++        call.response.dockerHeaders()
+         val entity = containers.resolveForDocker(call.parameters["id"] ?: "")
+             ?: return@post call.respondDockerError(HttpStatusCode.NotFound, "No such container: ${call.parameters["id"]}")
+-        containers.stop(entity.id)
++        try {
++            containers.stop(entity.id)
++        } catch (e: EngineException) {
++            return@post call.respondDockerError(HttpStatusCode.InternalServerError, scrubHostPaths(e.message ?: "stop failed"))
++        }
+         RemoteAuditLog.record("docker", "stop", entity.name)
+-        call.respondText("", ContentType.Text.Plain)
++        call.respondText("", ContentType.Text.Plain, HttpStatusCode.NoContent)
+     }
+ 
+     // proot 语义差异（m8_m9 §4.3）：无独立 kill 信号链，kill 走先子后父 stop
+     post("/containers/{id}/kill") {
++        call.response.dockerHeaders()
+         val entity = containers.resolveForDocker(call.parameters["id"] ?: "")
+             ?: return@post call.respondDockerError(HttpStatusCode.NotFound, "No such container: ${call.parameters["id"]}")
+-        containers.stop(entity.id)
++        try {
++            containers.stop(entity.id)
++        } catch (e: EngineException) {
++            return@post call.respondDockerError(HttpStatusCode.InternalServerError, scrubHostPaths(e.message ?: "kill failed"))
++        }
+         RemoteAuditLog.record("docker", "kill", entity.name)
+-        call.respondText("", ContentType.Text.Plain)
++        call.respondText("", ContentType.Text.Plain, HttpStatusCode.NoContent)
+     }
+ 
+     post("/containers/{id}/restart") {
++        call.response.dockerHeaders()
+         val entity = containers.resolveForDocker(call.parameters["id"] ?: "")
+             ?: return@post call.respondDockerError(HttpStatusCode.NotFound, "No such container: ${call.parameters["id"]}")
+         runCatching { containers.stop(entity.id) }
+-        containers.start(entity.id)
++        try {
++            containers.start(entity.id)
++        } catch (e: EngineException) {
++            return@post call.respondDockerError(HttpStatusCode.InternalServerError, scrubHostPaths(e.message ?: "restart failed"))
++        }
+         RemoteAuditLog.record("docker", "restart", entity.name)
+-        call.respondText("", ContentType.Text.Plain)
++        call.respondText("", ContentType.Text.Plain, HttpStatusCode.NoContent)
++    }
++
++    // docker run（前台模式）先调 wait 再调 start：condition=next-exit 且 CREATED 时必须先等待启动
++    post("/containers/{id}/wait") {
++        call.response.dockerHeaders()
++        val entity = containers.resolveForDocker(call.parameters["id"] ?: "")
++            ?: return@post call.respondDockerError(HttpStatusCode.NotFound, "No such container: ${call.parameters["id"]}")
++        val condition = call.request.queryParameters["condition"] ?: "not-running"
++        val deadline = System.currentTimeMillis() + WAIT_TIMEOUT_MS
++        if (condition == "next-exit" && !containers.isRunning(entity.id) && entity.status == ContainerStatus.CREATED) {
++            val startDeadline = System.currentTimeMillis() + ATTACH_START_WAIT_MS
++            while (!containers.isRunning(entity.id) && System.currentTimeMillis() < startDeadline) {
++                delay(100)
++            }
++        }
++        while (containers.isRunning(entity.id) && System.currentTimeMillis() < deadline) {
++            delay(250)
++        }
++        if (autoRemoveContainers.remove(entity.id)) {
++            runCatching { containers.remove(entity.id) }
++        }
++        call.respondText(
++            buildJsonObject { put("StatusCode", 0) }.toString(),
++            DockerJson.JSON,
++        )
++    }
++
++    // docker run / docker attach：支持 Docker CLI 必需的 HTTP 101 `Upgrade: tcp`
++    post("/containers/{id}/attach") {
++        call.response.dockerHeaders()
++        val entity = containers.resolveForDocker(call.parameters["id"] ?: "")
++            ?: return@post call.respondDockerError(HttpStatusCode.NotFound, "No such container: ${call.parameters["id"]}")
++        val attachStdin = call.request.queryParameters["stdin"] == "1" ||
++            call.request.queryParameters["stdin"] == "true"
++        val containerId = entity.id
++        if (isTcpUpgradeRequest(call)) {
++            call.respond(
++                DockerTcpUpgrade(
++                    contentType = DOCKER_MULTIPLEXED_STREAM,
++                ) { input, output, engineContext ->
++                    val connScope = CoroutineScope(engineContext + SupervisorJob())
++                    connScope.launch {
++                        var stdinJob: Job? = null
++                        try {
++                            // Docker CLI 先 /attach 再 /start，等待容器启动
++                            val startDeadline = System.currentTimeMillis() + ATTACH_START_WAIT_MS
++                            while (!containers.isRunning(containerId) && System.currentTimeMillis() < startDeadline) {
++                                delay(100)
++                            }
++                            if (attachStdin) {
++                                stdinJob = launch {
++                                    forwardStdinLines(input, containerId, containers)
++                                }
++                            }
++                            var offset = 0L
++                            var idleAfterExit = 0
++                            val streamDeadline = System.currentTimeMillis() + EXEC_STREAM_TIMEOUT_MS
++                            while (System.currentTimeMillis() < streamDeadline) {
++                                val chunk = containers.readLogFrom(containerId, offset)
++                                if (chunk.lines.isNotEmpty()) {
++                                    output.writeDockerStreamFrame(
++                                        chunk.lines.joinToString("\n", postfix = "\n").toByteArray(),
++                                    )
++                                    offset = chunk.nextOffset
++                                    idleAfterExit = 0
++                                }
++                                if (!containers.isRunning(containerId)) {
++                                    if (++idleAfterExit >= 2) break
++                                }
++                                delay(250)
++                            }
++                        } catch (e: Throwable) {
++                            output.cancel(e)
++                            input.cancel(e)
++                        } finally {
++                            stdinJob?.cancel()
++                            runCatching { output.flushAndClose() }
++                        }
++                    }
++                },
++            )
++            return@post
++        }
++        call.respondBytesWriter(contentType = DOCKER_MULTIPLEXED_STREAM) {
++            val startDeadline = System.currentTimeMillis() + ATTACH_START_WAIT_MS
++            while (!containers.isRunning(containerId) && System.currentTimeMillis() < startDeadline) {
++                delay(100)
++            }
++            followContainerLogs(containerId, containers)
++        }
+     }
+ 
+     delete("/containers/{id}") {
++        call.response.dockerHeaders()
+         val entity = containers.resolveForDocker(call.parameters["id"] ?: "")
+             ?: return@delete call.respondDockerError(HttpStatusCode.NotFound, "No such container: ${call.parameters["id"]}")
+-        containers.remove(entity.id)
++        autoRemoveContainers.remove(entity.id)
++        try {
++            containers.remove(entity.id)
++        } catch (e: EngineException) {
++            return@delete call.respondDockerError(HttpStatusCode.InternalServerError, scrubHostPaths(e.message ?: "remove failed"))
++        }
+         RemoteAuditLog.record("docker", "rm", entity.name)
+-        call.respondText(buildJsonObject { put("Id", entity.dockerId ?: entity.id) }.toString(), DockerJson.JSON)
++        call.respondText("", ContentType.Text.Plain, HttpStatusCode.NoContent)
+     }
+ 
+     post("/containers/{id}/rename") {
++        call.response.dockerHeaders()
+         val newName = call.request.queryParameters["name"]
+             ?: return@post call.respondDockerError(HttpStatusCode.BadRequest, "query 'name' required")
+         val entity = containers.resolveForDocker(call.parameters["id"] ?: "")
+@@ -149,32 +313,51 @@ internal fun Route.dockerWriteRoutes(
+         try {
+             containers.rename(entity.id, newName)
+         } catch (e: EngineException) {
+-            return@post call.respondDockerError(HttpStatusCode.Conflict, e.message ?: "rename failed")
++            return@post call.respondDockerError(HttpStatusCode.Conflict, scrubHostPaths(e.message ?: "rename failed"))
+         }
+         RemoteAuditLog.record("docker", "rename", "${entity.name} -> $newName")
+-        call.respondText("", ContentType.Text.Plain)
++        call.respondText("", ContentType.Text.Plain, HttpStatusCode.NoContent)
++    }
++
++    // proot 运行时不支持 Dockerfile 构建层（BuildKit/overlayfs）：返回 501 明示原因，避免 404 误导
++    post("/build") {
++        call.response.dockerHeaders()
++        call.respondDockerError(
++            HttpStatusCode.NotImplemented,
++            "docker build is not supported on Droid Containers (proot runtime); build on PC/CI and push to a registry or import via docker save.",
++        )
+     }
+ 
+     // docker pull：application/json 行流进度（m8_m9 §4.4-2）
+     post("/images/create") {
+         call.response.dockerHeaders()
+-        val fromImage = call.request.queryParameters["fromImage"]
++        val fromImage = call.request.queryParameters["fromImage"]?.takeIf { it.isNotBlank() }
+             ?: return@post call.respondDockerError(HttpStatusCode.BadRequest, "query 'fromImage' required")
+-        val tag = call.request.queryParameters["tag"]?.takeIf { it.isNotBlank() } ?: "latest"
+-        val ref = if (fromImage.contains(":") && tag == "latest") fromImage else "$fromImage:$tag"
++        val tag = call.request.queryParameters["tag"]
++        val ref = DockerJson.resolvePullRef(fromImage, tag)
+         RemoteAuditLog.record("docker", "pull", ref)
+         call.respondBytesWriter(contentType = DockerJson.JSON) {
+-            val pullJob = scope.launch { runCatching { images.pull(ref) } }
+-            var lastStage: String? = null
++            val pullError = AtomicReference<Throwable?>(null)
++            val pullJob = scope.launch {
++                try {
++                    images.pull(ref)
++                } catch (e: Throwable) {
++                    pullError.set(e)
++                }
++            }
++            var lastSnapshotKey: String? = null
+             // 总时长上限（审查 P1-8）：拉取悬挂时不得永久占用连接与协程
+             val deadline = System.currentTimeMillis() + PULL_STREAM_TIMEOUT_MS
+             while (pullJob.isActive && System.currentTimeMillis() < deadline) {
+                 val progress = images.pullStates.value[ref]
+-                val stage = progress?.stage?.name ?: "PULLING"
+-                if (stage != lastStage) {
+-                    lastStage = stage
++                val downloaded = progress?.downloadedBytes ?: 0L
++                val total = progress?.totalBytes ?: 0L
++                val message = progress?.message?.takeIf { it.isNotBlank() } ?: "Pulling $ref"
++                val snapshotKey = "$message|$downloaded|$total"
++                if (snapshotKey != lastSnapshotKey) {
++                    lastSnapshotKey = snapshotKey
+                     val line = buildJsonObject {
+-                        put("status", progress?.message ?: "Pulling $ref")
++                        put("status", message)
+                         put("id", ref)
+                         progress?.let {
+                             put("progressDetail", buildJsonObject {
+@@ -190,14 +373,23 @@ internal fun Route.dockerWriteRoutes(
+             }
+             val timedOut = pullJob.isActive
+             if (timedOut) pullJob.cancel()
+-            val failed = timedOut ||
+-                images.pullStates.value[ref]?.stage == cn.yzapp.androidcontainer.core.model.PullStage.FAILED
+-            val finalLine = if (failed) {
+-                buildJsonObject {
+-                    put("error", if (timedOut) "pull timed out: $ref" else "pull failed: $ref")
+-                }.toString()
+-            } else {
+-                buildJsonObject {
++            val error = pullError.get()
++            val finalLine = when {
++                timedOut -> {
++                    val msg = "pull timed out: $ref"
++                    buildJsonObject {
++                        put("error", msg)
++                        put("errorDetail", buildJsonObject { put("message", msg) })
++                    }.toString()
++                }
++                error != null -> {
++                    val msg = scrubHostPaths(error.message ?: error.javaClass.simpleName)
++                    buildJsonObject {
++                        put("error", msg)
++                        put("errorDetail", buildJsonObject { put("message", msg) })
++                    }.toString()
++                }
++                else -> buildJsonObject {
+                     put("status", "Status: Downloaded newer image for $ref")
+                     put("id", ref)
+                 }.toString()
+@@ -207,16 +399,27 @@ internal fun Route.dockerWriteRoutes(
+         }
+     }
+ 
+-    delete("/images/{name}") {
+-        val ref = call.parameters["name"] ?: ""
+-        val ok = runCatching { images.remove(ref) }.isSuccess
+-        if (!ok) {
+-            return@delete call.respondDockerError(HttpStatusCode.NotFound, "No such image: $ref")
++    // 支持含斜杠的镜像名（如 linuxserver/nginx:latest、ghcr.io/org/app:1.0）
++    delete("/images/{name...}") {
++        call.response.dockerHeaders()
++        val segments = call.parameters.getAll("name").orEmpty()
++        val ref = DockerJson.decodeImagePath(segments)
++        val matched = DockerJson.findImageForDocker(images.inventory.first(), ref)
++            ?: return@delete call.respondDockerError(HttpStatusCode.NotFound, "No such image: $ref")
++        try {
++            images.remove(matched.ref)
++        } catch (e: EngineException) {
++            val status = if (e.code == EngineErrorCode.IMAGE_IN_USE) {
++                HttpStatusCode.Conflict
++            } else {
++                HttpStatusCode.InternalServerError
++            }
++            return@delete call.respondDockerError(status, scrubHostPaths(e.message ?: "remove failed"))
+         }
+-        RemoteAuditLog.record("docker", "rmi", ref)
++        RemoteAuditLog.record("docker", "rmi", matched.ref)
+         call.respondText(
+             buildJsonArray {
+-                add(buildJsonObject { put("Untagged", ref); put("Deleted", ref) })
++                add(buildJsonObject { put("Untagged", DockerJson.repoTag(matched.ref)); put("Deleted", DockerJson.imageId(matched.ref)) })
+             }.toString(),
+             DockerJson.JSON,
+         )
+@@ -232,14 +435,17 @@ internal fun Route.dockerWriteRoutes(
+             return@post call.respondDockerError(HttpStatusCode.Conflict, "Container ${entity.name} is not running")
+         }
+         val body = parseJsonObject(call.receiveTextLimited())
+-        val cmd = (body?.get("Cmd") as? kotlinx.serialization.json.JsonArray)
++        val cmd = (body?.get("Cmd") as? JsonArray)
+             ?.mapNotNull { (it as? JsonPrimitive)?.content }
+             ?: emptyList()
+         if (cmd.isEmpty()) {
+             return@post call.respondDockerError(HttpStatusCode.BadRequest, "field 'Cmd' required")
+         }
+-        val tty = (body?.get("Tty") as? JsonPrimitive)?.content?.toBooleanStrictOrNull() ?: false
+-        val execId = ExecRegistry.create(ExecRegistry.ExecConfig(entity.id, cmd.joinToString(" "), tty))
++        val tty = body?.boolean("Tty") == true
++        val attachStdin = body?.boolean("AttachStdin") == true
++        val execId = ExecRegistry.create(
++            ExecRegistry.ExecConfig(entity.id, DockerJson.shellJoin(cmd), tty, attachStdin),
++        )
+         call.respondText(
+             buildJsonObject { put("Id", execId) }.toString(),
+             DockerJson.JSON,
+@@ -248,6 +454,7 @@ internal fun Route.dockerWriteRoutes(
+     }
+ 
+     post("/exec/{id}/start") {
++        call.response.dockerHeaders()
+         val execId = call.parameters["id"] ?: ""
+         val config = ExecRegistry.get(execId)
+             ?: return@post call.respondDockerError(HttpStatusCode.NotFound, "No such exec instance: $execId")
+@@ -258,28 +465,85 @@ internal fun Route.dockerWriteRoutes(
+             )
+         }
+         val body = parseJsonObject(call.receiveTextLimited())
+-        val detach = (body?.get("Detach") as? JsonPrimitive)?.content?.toBooleanStrictOrNull() ?: false
++        val detach = body?.boolean("Detach") == true
+         if (detach) {
+-            containers.exec(config.containerId, config.command)
++            try {
++                containers.exec(config.containerId, config.command)
++            } catch (e: EngineException) {
++                return@post call.respondDockerError(HttpStatusCode.Conflict, scrubHostPaths(e.message ?: "exec failed"))
++            }
+             RemoteAuditLog.record("docker", "exec", "${config.containerId}: ${config.command} (detach)")
+             call.respondText("", ContentType.Text.Plain)
+             return@post
+         }
+-        // 非 tty raw-stream：exec 输出汇入运行日志 → 记录偏移后增量推帧，
+-        // 空闲 1.5s（或容器停止后一轮无新增）视为命令结束（无独立进程退出信号）
+         val startOffset = containers.readLogFrom(config.containerId, Long.MAX_VALUE).nextOffset
+-        containers.exec(config.containerId, config.command)
++        try {
++            containers.exec(config.containerId, config.command)
++        } catch (e: EngineException) {
++            return@post call.respondDockerError(HttpStatusCode.Conflict, scrubHostPaths(e.message ?: "exec failed"))
++        }
+         RemoteAuditLog.record("docker", "exec", "${config.containerId}: ${config.command}")
+-        call.respondBytesWriter(contentType = ContentType.parse("application/vnd.docker.raw-stream")) {
++
++        if (isTcpUpgradeRequest(call)) {
++            call.respond(
++                DockerTcpUpgrade(
++                    contentType = DOCKER_RAW_STREAM,
++                ) { input, output, engineContext ->
++                    val connScope = CoroutineScope(engineContext + SupervisorJob())
++                    connScope.launch {
++                        val stdinClosed = AtomicBoolean(!config.attachStdin)
++                        var stdinJob: Job? = null
++                        try {
++                            if (config.attachStdin) {
++                                stdinJob = launch {
++                                    try {
++                                        forwardStdinLines(input, config.containerId, containers)
++                                    } finally {
++                                        stdinClosed.set(true)
++                                    }
++                                }
++                            }
++                            var offset = startOffset
++                            var idleRounds = 0
++                            val deadline = System.currentTimeMillis() + EXEC_STREAM_TIMEOUT_MS
++                            while (System.currentTimeMillis() < deadline) {
++                                val chunk = containers.readLogFrom(config.containerId, offset)
++                                if (chunk.lines.isNotEmpty()) {
++                                    output.writeDockerStreamFrame(
++                                        chunk.lines.joinToString("\n", postfix = "\n").toByteArray(),
++                                    )
++                                    offset = chunk.nextOffset
++                                    idleRounds = 0
++                                } else {
++                                    idleRounds++
++                                    val stopped = !containers.isRunning(config.containerId)
++                                    if (stopped && idleRounds >= 2) break
++                                    if (stdinClosed.get() && idleRounds >= 3) break
++                                }
++                                delay(250)
++                            }
++                        } catch (e: Throwable) {
++                            output.cancel(e)
++                            input.cancel(e)
++                        } finally {
++                            stdinJob?.cancel()
++                            runCatching { output.flushAndClose() }
++                        }
++                    }
++                },
++            )
++            return@post
++        }
++
++        // 非升级 raw-stream：空闲 1.5s（或容器停止后两轮无新增）视为命令结束
++        call.respondBytesWriter(contentType = DOCKER_RAW_STREAM) {
+             var offset = startOffset
+             var idleRounds = 0
+-            // 总时长上限（审查 P1-8）：follow 流（如 tail -f）必须有界，
+-            // 否则连接与协程会被永久占用
+             val deadline = System.currentTimeMillis() + EXEC_STREAM_TIMEOUT_MS
+             while (System.currentTimeMillis() < deadline) {
+                 val chunk = containers.readLogFrom(config.containerId, offset)
+                 if (chunk.lines.isNotEmpty()) {
+-                    writeStreamFrame(chunk.lines.joinToString("\n", postfix = "\n").toByteArray())
++                    writeDockerStreamFrame(chunk.lines.joinToString("\n", postfix = "\n").toByteArray())
+                     offset = chunk.nextOffset
+                     idleRounds = 0
+                 } else {
+@@ -293,17 +557,23 @@ internal fun Route.dockerWriteRoutes(
+     }
+ 
+     post("/exec/{id}/resize") {
++        call.response.dockerHeaders()
+         // proot 无 pty，resize 无意义；200 空响应保持 CLI 兼容
+         call.respondText("", ContentType.Text.Plain)
+     }
+ 
+     get("/exec/{id}/json") {
+-        val config = ExecRegistry.get(call.parameters["id"] ?: "")
+-            ?: return@get call.respondDockerError(HttpStatusCode.NotFound, "No such exec instance: ${call.parameters["id"]}")
++        call.response.dockerHeaders()
++        val execId = call.parameters["id"] ?: ""
++        val config = ExecRegistry.get(execId)
++            ?: return@get call.respondDockerError(HttpStatusCode.NotFound, "No such exec instance: $execId")
++        val dockerId = containers.resolveContainerRef(config.containerId)?.dockerId ?: config.containerId
+         call.respondText(
+             buildJsonObject {
+-                put("ID", call.parameters["id"] ?: "")
++                put("ID", execId)
+                 put("Running", false)
++                put("ExitCode", 0)
++                put("ContainerID", dockerId)
+                 put("ProcessConfig", buildJsonObject {
+                     put("tty", config.tty)
+                     put("entrypoint", "/bin/sh")
+@@ -315,27 +585,84 @@ internal fun Route.dockerWriteRoutes(
+     }
+ }
+ 
+-private suspend fun ByteWriteChannel.writeStreamFrame(payload: ByteArray) {
+-    val header = ByteArray(8)
+-    header[0] = 1 // stdout（stderr 也并流，m8_m9 §4.4-4）
+-    val len = payload.size
+-    header[4] = (len ushr 24).toByte()
+-    header[5] = (len ushr 16).toByte()
+-    header[6] = (len ushr 8).toByte()
+-    header[7] = len.toByte()
+-    writeFully(header, 0, 8)
+-    writeFully(payload, 0, len)
+-    flush()
++/**
++ * Docker HTTP 101 `Upgrade: tcp` 协议升级封装（Ktor 3 OutgoingContent.ProtocolUpgrade）。
++ */
++private class DockerTcpUpgrade(
++    override val contentType: ContentType,
++    private val handler: suspend (
++        input: ByteReadChannel,
++        output: ByteWriteChannel,
++        engineContext: CoroutineContext,
++    ) -> Job,
++) : OutgoingContent.ProtocolUpgrade() {
++    override val status: HttpStatusCode = HttpStatusCode.SwitchingProtocols
++    override val headers: Headers = headersOf(
++        HttpHeaders.Connection to listOf("Upgrade"),
++        HttpHeaders.Upgrade to listOf("tcp"),
++    )
++
++    override suspend fun upgrade(
++        input: ByteReadChannel,
++        output: ByteWriteChannel,
++        engineContext: CoroutineContext,
++        userContext: CoroutineContext,
++    ): Job = handler(input, output, engineContext)
+ }
+ 
++/** 将 TCP 升级通道的 stdin 按行转发到运行中容器的标准输入。 */
++private suspend fun forwardStdinLines(
++    input: ByteReadChannel,
++    containerId: String,
++    containers: ContainerRepository,
++) {
++    val buf = ByteArray(4096)
++    val lineBuf = ByteArrayOutputStream()
++    while (true) {
++        val n = input.readAvailable(buf, 0, buf.size)
++        if (n < 0) break
++        for (i in 0 until n) {
++            val b = buf[i]
++            if (b == '\n'.code.toByte()) {
++                val line = String(lineBuf.toByteArray(), Charsets.UTF_8).trimEnd('\r')
++                lineBuf.reset()
++                if (containers.isRunning(containerId)) {
++                    runCatching { containers.exec(containerId, line) }
++                }
++            } else {
++                lineBuf.write(b.toInt())
++            }
++        }
++    }
++    if (lineBuf.size() > 0 && containers.isRunning(containerId)) {
++        val trailing = String(lineBuf.toByteArray(), Charsets.UTF_8).trimEnd('\r')
++        runCatching { containers.exec(containerId, trailing) }
++    }
++}
++
++private fun isTcpUpgradeRequest(call: ApplicationCall): Boolean =
++    call.request.headers[HttpHeaders.Upgrade]?.equals("tcp", ignoreCase = true) == true
++
++private val DOCKER_MULTIPLEXED_STREAM: ContentType = ContentType.parse("application/vnd.docker.multiplexed-stream")
++private val DOCKER_RAW_STREAM: ContentType = ContentType.parse("application/vnd.docker.raw-stream")
++
+ /** pull 进度流总时长上限（审查 P1-8）：悬挂的拉取不得永久占用连接与协程。 */
+ private const val PULL_STREAM_TIMEOUT_MS = 30 * 60 * 1000L
+ 
+-/** exec follow 流总时长上限（审查 P1-8）：`tail -f` 一类命令同样必须有界。 */
++/** exec/attach 流总时长上限（审查 P1-8）：`tail -f` 一类命令同样必须有界。 */
+ private const val EXEC_STREAM_TIMEOUT_MS = 30 * 60 * 1000L
+ 
++/** wait 总时长上限（审查 P1-8）。 */
++private const val WAIT_TIMEOUT_MS = 30 * 60 * 1000L
++
++/** docker run 时 /attach 和 /wait 先于 /start 到达：等待启动的最长时间。 */
++private const val ATTACH_START_WAIT_MS = 15_000L
++
+ private fun parseJsonObject(text: String): JsonObject? =
+     runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
+ 
+ private fun JsonObject.string(key: String): String? =
+     (this[key] as? JsonPrimitive)?.content
++
++private fun JsonObject.boolean(key: String): Boolean? =
++    (this[key] as? JsonPrimitive)?.content?.toBooleanStrictOrNull()
+diff --git a/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/RemoteHttpServer.kt b/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/RemoteHttpServer.kt
+index a971382..c2d72a5 100644
+--- a/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/RemoteHttpServer.kt
++++ b/core/server/src/main/kotlin/cn/yzapp/androidcontainer/core/server/RemoteHttpServer.kt
+@@ -194,9 +194,10 @@ class RemoteHttpServer(
+         routing {
+             dockerApi(images, containers)
+             dockerWriteRoutes(images, containers, scope)
+-            // 版本协商（m8_m9 §4.2-3）：声明 v1.43，但任意 /v1.4x 路径均可路由
++            // 版本协商（m8_m9 §4.2-3）：声明 v1.43，任意 /v1.4x 路径均须同时挂载读与写路由
+             route("/v{apiVersion}") {
+                 dockerApi(images, containers)
++                dockerWriteRoutes(images, containers, scope)
+             }
+         }
+     }
+diff --git a/core/server/src/test/kotlin/cn/yzapp/androidcontainer/core/server/DockerHelpersTest.kt b/core/server/src/test/kotlin/cn/yzapp/androidcontainer/core/server/DockerHelpersTest.kt
+new file mode 100644
+index 0000000..855c0d0
+--- /dev/null
++++ b/core/server/src/test/kotlin/cn/yzapp/androidcontainer/core/server/DockerHelpersTest.kt
+@@ -0,0 +1,77 @@
++package cn.yzapp.androidcontainer.core.server
++
++import cn.yzapp.androidcontainer.core.data.db.ImageEntity
++import kotlinx.serialization.json.jsonArray
++import kotlinx.serialization.json.jsonPrimitive
++import kotlinx.serialization.json.long
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Test
++
++class DockerHelpersTest {
++
++    @Test
++    fun `resolvePullRef handles ports, tags, and digests`() {
++        assertEquals("alpine:latest", DockerJson.resolvePullRef("alpine", null))
++        assertEquals("alpine:3.20", DockerJson.resolvePullRef("alpine", "3.20"))
++        assertEquals("alpine:3.20", DockerJson.resolvePullRef("alpine:3.20", "3.20"))
++        assertEquals("alpine:3.20", DockerJson.resolvePullRef("alpine:3.20", "latest"))
++        assertEquals("localhost:5000/app:latest", DockerJson.resolvePullRef("localhost:5000/app", null))
++        assertEquals("localhost:5000/app:1.2", DockerJson.resolvePullRef("localhost:5000/app", "1.2"))
++        assertEquals("repo@sha256:abc", DockerJson.resolvePullRef("repo@sha256:abc", "latest"))
++    }
++
++    @Test
++    fun `decodeImagePath handles multi-segment and percent-encoded refs`() {
++        assertEquals(
++            "ghcr.io/org/app:1.0+build",
++            DockerJson.decodeImagePath(listOf("ghcr.io", "org", "app:1.0+build")),
++        )
++        assertEquals(
++            "library/alpine:3.20",
++            DockerJson.decodeImagePath(listOf("library%2Falpine%3A3.20")),
++        )
++    }
++
++    @Test
++    fun `shellJoin quotes arguments with spaces and apostrophes`() {
++        assertEquals("sh -c 'echo hello world'", DockerJson.shellJoin(listOf("sh", "-c", "echo hello world")))
++        assertEquals("echo 'it'\"'\"'s ok'", DockerJson.shellJoin(listOf("echo", "it's ok")))
++    }
++
++    @Test
++    fun `imageSummary emits Created in unix seconds and normalized RepoTags`() {
++        val ms = 1_766_340_836_123L
++        val entity = ImageEntity(
++            ref = "alpine",
++            repo = "library/alpine",
++            tag = "latest",
++            manifestDigest = "",
++            rootfsPath = "/tmp/rootfs",
++            sizeBytes = 4096L,
++            createdAt = ms,
++        )
++        val json = DockerJson.imageSummary(entity)
++        assertEquals(ms / 1000, json["Created"]!!.jsonPrimitive.long)
++        assertEquals("alpine:latest", json["RepoTags"]!!.jsonArray[0].jsonPrimitive.content)
++    }
++
++    @Test
++    fun `findImageForDocker matches exact ref, latest fallback, and id prefix`() {
++        val img = ImageEntity(
++            ref = "alpine:3.20",
++            repo = "library/alpine",
++            tag = "3.20",
++            manifestDigest = "",
++            rootfsPath = "/tmp/rootfs",
++            sizeBytes = 4096L,
++            createdAt = 1_700_000_000_000L,
++        )
++        val id = DockerJson.imageId(img.ref)
++        assertNotNull(DockerJson.findImageForDocker(listOf(img), "alpine:3.20"))
++        assertNotNull(DockerJson.findImageForDocker(listOf(img), id))
++        assertNotNull(DockerJson.findImageForDocker(listOf(img), id.removePrefix("sha256:").take(12)))
++        assertNull(DockerJson.findImageForDocker(listOf(img), "nonexistent:latest"))
++    }
++}

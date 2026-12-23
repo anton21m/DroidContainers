@@ -42,7 +42,7 @@ object ImageDefaultEntry {
         val json = Json.parseToJsonElement(configFile.readText()).jsonObject
         val config = json["config"] as? JsonObject ?: return null
         val dir = config["WorkingDir"]?.jsonPrimitive?.content
-        if (dir.isNullOrEmpty() || !dir.startsWith("/")) null else dir.trimEnd('/')
+        if (dir.isNullOrEmpty() || !dir.startsWith("/")) null else dir.trimEnd('/').ifEmpty { "/" }
     }.getOrDefault(null)
 
     private fun stringList(obj: JsonObject, key: String): List<String> = runCatching {
